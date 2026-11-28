@@ -20,7 +20,9 @@ export const AOT_THIN_WORKSPACE_EXTERNALS: readonly string[] = [
   '@deepseek-ai/cordis',
   '@deepseek-ai/cosmokit',
   '@deepseek-ai/dsh-brand',
+  '@deepseek-ai/dsh-credentials',
   '@deepseek-ai/dsh-error',
+  '@deepseek-ai/dsh-launch-environment',
   '@deepseek-ai/dsh-llm',
   '@deepseek-ai/dsh-scope',
   '@deepseek-ai/dsh-storage',
@@ -54,6 +56,7 @@ export const AOT_EXTRA_EXTERNALS: readonly string[] = [
 const EXTRA_OFFICIAL_WEB_PLUGINS: readonly string[] = [
   '@deepseek-ai/dsh-host-directory-picker-browse',
   '@deepseek-ai/dsh-client-ui-directory-picker-browse',
+  '@deepseek-ai/dsh-mcp-client',
 ]
 
 /** Packages excluded from the AOT Web Host table on non-matching platforms or non-Web surfaces. */
@@ -99,6 +102,14 @@ export interface StaticPluginEntry {
   readonly specifier: string
   /** Relative import path from the generated module directory to the built JS file. */
   readonly importPath: string
+}
+
+/** One `--external` workspace export pinned to its built JS file at AOT runtime. */
+export interface ExternalModuleResolution {
+  /** Bare package or subpath specifier imported at runtime. */
+  readonly specifier: string
+  /** Relative path from the generated module directory to the built JS file. */
+  readonly targetPath: string
 }
 
 /**
@@ -239,6 +250,68 @@ export function planStaticPluginEntries(
 }
 
 /**
+ * Enumerate every built JS entrypoint of `AOT_THIN_WORKSPACE_EXTERNALS` so runtime resolution
+ * always pins `--external` workspace imports to built `lib/` files instead of source `tsconfig` paths.
+ * @param repoRoot - Repository root directory.
+ * @param stagingDir - Directory where `entry.ts` will be written.
+ * @returns Resolved external entrypoint paths and any external packages missing built artifacts.
+ */
+export function planExternalModuleResolutions(
+  repoRoot: string,
+  stagingDir: string,
+): {
+  resolutions: ExternalModuleResolution[]
+  missing: string[]
+} {
+  const manifests = indexWorkspaceManifests(repoRoot)
+  const resolutions: ExternalModuleResolution[] = []
+  const missing: string[] = []
+
+  const toRel = (target: string): string => {
+    const relPath = relative(stagingDir, target).replaceAll('\\', '/')
+    return relPath.startsWith('.') ? relPath : `./${relPath}`
+  }
+
+  for (const pkgName of AOT_THIN_WORKSPACE_EXTERNALS) {
+    const manifest = manifests.get(pkgName)
+    if (manifest === undefined) {
+      missing.push(pkgName)
+      continue
+    }
+    let addedForPackage = false
+    if (manifest.exports !== undefined) {
+      for (const [subpath, target] of Object.entries(manifest.exports)) {
+        if (subpath.includes('*') || subpath === './package.json') continue
+        const relTarget = extractExportTarget(target)
+        if (relTarget === undefined || !/\.[cm]?js$/.test(relTarget)) continue
+        const full = resolve(manifest.dir, relTarget)
+        if (!existsSync(full)) {
+          missing.push(subpath === '.' ? pkgName : `${pkgName}/${subpath.slice(2)}`)
+          continue
+        }
+        resolutions.push({
+          specifier: subpath === '.' ? pkgName : `${pkgName}/${subpath.slice(2)}`,
+          targetPath: toRel(full),
+        })
+        addedForPackage = true
+      }
+    } else if (manifest.main !== undefined && /\.[cm]?js$/.test(manifest.main)) {
+      const full = resolve(manifest.dir, manifest.main)
+      if (existsSync(full)) {
+        resolutions.push({ specifier: pkgName, targetPath: toRel(full) })
+        addedForPackage = true
+      } else {
+        missing.push(pkgName)
+      }
+    }
+    if (!addedForPackage && !missing.includes(pkgName)) {
+      missing.push(pkgName)
+    }
+  }
+  return { resolutions, missing }
+}
+
+/**
  * Render the generated TypeScript module exporting `BUILTIN_PLUGINS`.
  * @param entries - Static plugin entries to emit.
  * @returns TypeScript source text ending with a trailing newline.
@@ -257,12 +330,39 @@ export function renderBuiltinPluginsModule(entries: readonly StaticPluginEntry[]
 /**
  * Render the AOT entrypoint dispatching embedded PTC worker modes before CLI boot.
  * @param ptcProcessImportPath - Relative path from staging dir to `ptc-runtime-node/lib/process.js`.
+ * @param externalResolutions - Built JS paths pinned for `--external` workspace packages at runtime.
  * @returns TypeScript source text ending with a trailing newline.
  */
-export function renderAotEntryModule(ptcProcessImportPath: string): string {
+export function renderAotEntryModule(
+  ptcProcessImportPath: string,
+  externalResolutions: readonly ExternalModuleResolution[] = [],
+): string {
+  const externalResolverLines = externalResolutions.length === 0
+    ? []
+    : [
+      '  const aotStagingDir = import.meta.dirname',
+      '  const externalRelPaths: Readonly<Record<string, string>> = {',
+      ...externalResolutions.map(
+        entry => `    ${JSON.stringify(entry.specifier)}: ${JSON.stringify(entry.targetPath)},`,
+      ),
+      '  }',
+      "  if (typeof Bun !== 'undefined' && typeof Bun.plugin === 'function') {",
+      '    Bun.plugin({',
+      "      name: 'dsh-aot-workspace-externals',",
+      '      setup(build) {',
+      '        build.onResolve({ filter: /^@deepseek-ai\\// }, (args) => {',
+      '          const rel = externalRelPaths[args.path]',
+      '          return rel === undefined ? undefined : { path: resolve(aotStagingDir, rel) }',
+      '        })',
+      '      },',
+      '    })',
+      '  }',
+    ]
+
   return [
     "import { readFileSync } from 'node:fs'",
     "import { createRequire } from 'node:module'",
+    "import { resolve } from 'node:path'",
     '',
     "if (process.env.DSH_PTC_RUNTIME_NODE === '1') {",
     "  Reflect.deleteProperty(process.env, 'DSH_PTC_RUNTIME_NODE')",
@@ -280,6 +380,7 @@ export function renderAotEntryModule(ptcProcessImportPath: string): string {
     '    process.exitCode = 2',
     '  }',
     '} else {',
+    ...externalResolverLines,
     "  Reflect.set(globalThis, Symbol.for('dsh.ptc.embeddedRuntime'), true)",
     "  const { registerStaticPluginImporters } = await import('@deepseek-ai/dsh-app-boot')",
     "  const { runCli } = await import('../lib/bin.js')",
@@ -335,6 +436,13 @@ export function buildAotWebHost(options: BuildAotWebHostOptions = {}): {
       )
     }
 
+    const externalPlan = planExternalModuleResolutions(repoRoot, stagingDir)
+    if (externalPlan.missing.length > 0) {
+      throw new Error(
+        `build-aot-web-host: ${String(externalPlan.missing.length)} external workspace package(s) missing built lib artifacts: ${externalPlan.missing.join(', ')}`,
+      )
+    }
+
     const ptcProcessFile = join(repoRoot, 'packages/ptc-runtime/ptc-runtime-node/lib/process.js')
     if (!existsSync(ptcProcessFile)) {
       throw new Error(`build-aot-web-host: built PTC worker entry missing at ${ptcProcessFile}; run build:artifacts first`)
@@ -345,7 +453,7 @@ export function buildAotWebHost(options: BuildAotWebHostOptions = {}): {
     const tsconfigOverride = join(stagingDir, 'tsconfig.aot.json')
     writeFileSync(tsconfigOverride, '{}\n')
     writeFileSync(join(stagingDir, 'builtin-plugins.generated.ts'), renderBuiltinPluginsModule(plan.entries))
-    writeFileSync(join(stagingDir, 'entry.ts'), renderAotEntryModule(ptcProcessImportPath))
+    writeFileSync(join(stagingDir, 'entry.ts'), renderAotEntryModule(ptcProcessImportPath, externalPlan.resolutions))
 
     const externalArgs: string[] = []
     for (const pkg of [...AOT_THIN_WORKSPACE_EXTERNALS, ...AOT_EXTRA_EXTERNALS]) {
