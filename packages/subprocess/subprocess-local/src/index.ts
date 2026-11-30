@@ -10,7 +10,7 @@
 
 import { constants } from 'node:fs'
 import { access, stat } from 'node:fs/promises'
-import { userInfo } from 'node:os'
+import os from 'node:os'
 import { delimiter, extname, isAbsolute, resolve } from 'node:path'
 import type { Duplex } from 'node:stream'
 import { Context } from '@deepseek-ai/cordis'
@@ -49,7 +49,8 @@ import { launchWindowsJob, probeWindowsJob } from './windows-job.ts'
 import { targetEnvironment } from './runner-launch.ts'
 import { createProcessInspector } from './process-inspector.ts'
 import type { ProcessInspector } from './process-inspector.ts'
-import { LocalTerminalHandle } from './terminal.ts'
+import { bunTerminalSpawn } from './bun-terminal.ts'
+import { LocalTerminalHandle, type LocalPty } from './terminal.ts'
 import { prepareShellActivity } from './shell-activity.ts'
 
 const requireNodePty = createLazyRequire<typeof NodePty>('node-pty', import.meta.url)
@@ -294,7 +295,7 @@ export class LocalSubprocessRuntime extends SubprocessRuntime {
   async terminalEnvironment(signal?: AbortSignal): Promise<SubprocessTerminalEnvironment> {
     signal?.throwIfAborted()
     const platform = process.platform === 'win32' ? 'windows' : 'posix'
-    const defaultShell = platform === 'windows' ? process.env.ComSpec || undefined : process.env.SHELL || userInfo().shell || undefined
+    const defaultShell = platform === 'windows' ? process.env.ComSpec || undefined : process.env.SHELL || loginShell()
     return { platform, ...defaultShell === undefined ? {} : { defaultShell } }
   }
 
@@ -312,7 +313,7 @@ export class LocalSubprocessRuntime extends SubprocessRuntime {
     const platform = this.internals.platform ?? process.platform
     const activity = prepareShellActivity(spec, env, platform)
     const launch = activity === undefined ? spec : { ...spec, argv: activity.argv, env: activity.env }
-    const options: IPtyForkOptions | IWindowsPtyForkOptions = {
+    const options = {
       name: spec.terminalType,
       rows: spec.rows,
       cols: spec.cols,
@@ -323,19 +324,19 @@ export class LocalSubprocessRuntime extends SubprocessRuntime {
       // readiness path cannot match; the console host node-pty ships emits it
       // verbatim, see [Agent Note](../../../../.agents/notes/implemented/bug-fix/2026-09-28-pty-bundled-console-host.md).
       ...(platform === 'win32' ? { useConptyDll: true } : {}),
-    }
+    } satisfies IPtyForkOptions | IWindowsPtyForkOptions
     const linuxScope = containmentMode === 'linux-scope' ? this.linuxScopeDecision : undefined
     let scope: ReturnType<typeof prepareLinuxTerminalScope> | undefined
-    let terminal: NodePty.IPty
+    let terminal: LocalPty
     try {
       scope = linuxScope === undefined
         ? undefined
         : prepareLinuxTerminalScope(launch, { ...activity?.env ?? env, PWD: spec.cwd, TERM: spec.terminalType }, linuxScope.literalArgv)
-      if (scope !== undefined) { options.cwd = scope.cwd; options.env = scope.env }
-      terminal = loadNodePty().spawn(
+      const spawn = bunTerminalSpawn(platform) ?? loadNodePty().spawn
+      terminal = spawn(
         scope?.command ?? file,
         scope?.args ?? [...launch.argv.slice(1)],
-        options,
+        scope === undefined ? options : { ...options, cwd: scope.cwd, env: scope.env },
       )
     } catch (error) {
       scope?.cleanup()
@@ -374,6 +375,12 @@ export class LocalSubprocessRuntime extends SubprocessRuntime {
     void handle.done.then(release, release).catch(() => {})
     return handle
   }
+}
+
+/** Bun can report an unavailable account login shell as the literal "unknown". */
+function loginShell(): string | undefined {
+  const shell = os.userInfo().shell
+  return shell && shell !== 'unknown' ? shell : undefined
 }
 
 /** Whether `path` is a regular file the current user may execute; rejects when `path` cannot be inspected. */

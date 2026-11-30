@@ -1,4 +1,4 @@
-/** Local node-pty terminal-process implementation for the subprocess seam. */
+/** Local terminal-process implementation for the subprocess seam. */
 
 import { Buffer } from 'node:buffer'
 import { constants } from 'node:os'
@@ -14,6 +14,9 @@ import type {
 import type { BoundProcessOwner } from './managed-owner.ts'
 import type { ProcessIdentity, ProcessInspector, ProcessSnapshot } from './process-inspector.ts'
 import type { ShellActivity } from './shell-activity.ts'
+
+/** Synchronous PTY operations used by the local terminal handle. */
+export type LocalPty = Pick<IPty, 'pid' | 'onData' | 'onExit' | 'write' | 'resize' | 'kill' | 'pause' | 'resume'>
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
@@ -52,7 +55,7 @@ function signalName(number: number | undefined): NodeJS.Signals | null {
  * ownership stays below the PTY backend.
  * The seam's terminate() promise — no write, inspection, or signal in flight
  * after settlement — holds here without operation tracking only because every
- * handle call completes synchronously under the hood (node-pty write, ps-based
+ * handle call completes synchronously under the hood (PTY write, ps-based
  * inspection). A first genuinely asynchronous step in any handle call must add
  * the tracking a remote provider needs.
  */
@@ -77,13 +80,13 @@ export class LocalTerminalHandle implements SubprocessTerminalHandle {
   private readonly rootIdentity: ProcessIdentity | undefined
 
   /**
-   * @param terminal - allocated node-pty process.
+   * @param terminal - allocated PTY process.
    * @param inspector - platform process/session operations.
    * @param graceMs - TERM-to-KILL and exit-wait grace.
    * @param platform - host platform; defaults to the running platform, injectable for deterministic tests.
    */
   constructor(
-    private readonly terminal: IPty,
+    private readonly terminal: LocalPty,
     private readonly inspector: ProcessInspector,
     private readonly graceMs: number,
     private readonly platform: NodeJS.Platform = process.platform,
@@ -131,12 +134,12 @@ export class LocalTerminalHandle implements SubprocessTerminalHandle {
     })
   }
 
-  /** Whether node-pty has not yet published the top-level exit event. */
+  /** Whether the PTY has not yet published the top-level exit event. */
   get running(): boolean {
     return !this.exited
   }
 
-  // node-pty writes synchronously; the seam returns a promise for remote transports.
+  // PTY writes synchronously; the seam returns a promise for remote transports.
   // oxlint-disable-next-line typescript/require-await -- Preserve promise rejection semantics at the async provider contract.
   async write(data: string): Promise<void> {
     if (this.exited) throw new Error('terminal process has exited')
@@ -256,7 +259,7 @@ export class LocalTerminalHandle implements SubprocessTerminalHandle {
     try {
       this.terminal.kill('SIGKILL')
     } catch (_unidentifiedShellExitedDuringHostExit) {
-      // Without a captured identity, node-pty is the only root kill primitive.
+      // Without a captured identity, the PTY is the only root kill primitive.
     }
   }
 

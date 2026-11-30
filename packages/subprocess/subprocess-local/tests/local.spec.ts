@@ -12,6 +12,9 @@ import type { SubprocessSpawnSpec, SubprocessTerminalHandle, SubprocessTerminalS
 import { childEnv } from '../src/spawn.ts'
 import { LinuxScopeNotStartedError, signalLinuxDirectProcess } from '../src/linux-scope.ts'
 
+// These allocation fixtures exercise the node-pty loader, including its native load failure.
+vi.mock('../src/bun-terminal.ts', () => ({ bunTerminalSpawn: () => undefined }))
+
 function mockWin32ForIsolatedRuntime(): void {
   vi.doMock('@deepseek-ai/dsh-win32-process', () => ({
     loadWin32ProcessBindings: vi.fn(),
@@ -83,6 +86,9 @@ describe('LocalSubprocessRuntime', () => {
       })
       vi.stubEnv('SHELL', '')
       await expect(ctx.subprocess.terminalEnvironment()).resolves.toEqual({ platform: 'posix', defaultShell: '/account/shell' })
+      vi.stubEnv('SHELL', undefined)
+      loginShell = 'unknown'
+      await expect(ctx.subprocess.terminalEnvironment()).resolves.toEqual({ platform: 'posix' })
       loginShell = ''
       await expect(ctx.subprocess.terminalEnvironment()).resolves.toEqual({ platform: 'posix' })
       loginShell = null
