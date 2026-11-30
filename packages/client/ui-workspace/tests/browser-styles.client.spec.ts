@@ -92,9 +92,22 @@ describe('WorkspaceBrowser.module.css list', () => {
 
   it('keeps 2px between rows and 4px between workspace groups', () => {
     expect(declarations('.flatList > * + *')?.get('margin-top')).toBe('2px')
+    expect(declarations('.flatList > [data-section] > * + *')?.get('margin-top')).toBe('2px')
     expect(declarations(".searchTree > [role='treeitem'] + [role='treeitem']")?.get('margin-top')).toBe('2px')
     expect(declarations('.groupSection > * + *')?.get('margin-top')).toBe('2px')
     expect(declarations('.groupSection + .groupSection')?.get('margin-top')).toBe('4px')
+  })
+
+  it('labels flat-list sections on the toolbar label axis, apart from the rows above them', () => {
+    const heading = declarations('.sectionHeading')
+    expect(heading?.get('height')).toBe('28px')
+    expect(heading?.get('font-size')).toBe('12px')
+    expect(heading?.get('line-height')).toBe('16px')
+    expect(heading?.get('color')).toBe('var(--dsw-alias-label-tertiary)')
+    // The toolbar label sits 1px inside the row padding; the section labels share its text start.
+    expect(heading?.get('padding')).toBe('0 var(--dsh-sidebar-row-padding) 0 calc(var(--dsh-sidebar-row-padding) - 1px)')
+    // Also after the provisional blank row, so the first heading keeps that distance.
+    expect(declarations(".flatList > * + [role='group']")?.get('margin-top')).toBe('10px')
   })
 
   it('draws drag targets as a leading chevron joined to the insertion line', () => {

@@ -2362,6 +2362,142 @@ describe('WorkspaceBrowser', () => {
       .toEqual(['two', 'one', 'three'])
   })
 
+  it('splits the flat list into labelled pinned and other sections only while a pinned row is visible', () => {
+    const sessions = sessionState([summary('one', 3), summary('two', 2), summary('three', 1)])
+    const b = mount({
+      useSessions: hook(sessions),
+      useWorkspaces: hook(workspaceState([], [], [sid('one')])),
+    })
+    // Grouped browsing keeps pinned rows inside their section without labels.
+    fireEvent.click(screen.getByText('未分组'))
+    expect(screen.queryByRole('group', { name: '已置顶' })).toBeNull()
+    for (const row of screen.getAllByRole('treeitem')) expect(row.getAttribute('aria-level')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '视图选项' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '单列表' }))
+    const pinned = screen.getByRole('group', { name: '已置顶' })
+    const other = screen.getByRole('group', { name: '其他会话' })
+    // The section containers would otherwise read as a nesting level.
+    for (const row of screen.getAllByRole('treeitem')) expect(row.getAttribute('aria-level')).toBe('1')
+    expect(within(pinned).getAllByRole('treeitem').map(row => row.textContent)).toEqual([expect.stringContaining('one')])
+    expect(within(other).getAllByRole('treeitem').map(row => row.textContent)).toEqual([
+      expect.stringContaining('two'), expect.stringContaining('three'),
+    ])
+    // The headings are visual only and carry row keys in DOM order for AnimatedRows.
+    expect(pinned.compareDocumentPosition(other) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(screen.getByText('已置顶').closest('[aria-hidden="true"]')).toBeTruthy()
+    expect([...b.view.container.querySelectorAll<HTMLElement>('[data-row-key]')].map(row => row.dataset.rowKey)).toEqual([
+      'section:pinned', 'session:one', 'section:other', 'session:two', 'session:three',
+    ])
+
+    // Unpinning the last pinned row dissolves both sections into one run.
+    rerender(b, { useWorkspaces: hook(workspaceState([], [])) })
+    expect(screen.queryByRole('group')).toBeNull()
+    expect(screen.queryByText('其他会话')).toBeNull()
+    for (const row of screen.getAllByRole('treeitem')) expect(row.getAttribute('aria-level')).toBe('1')
+    expect(screen.getAllByRole('treeitem').map(row => row.textContent)).toEqual([
+      expect.stringContaining('one'), expect.stringContaining('two'), expect.stringContaining('three'),
+    ])
+  })
+
+  it('keeps the provisional blank above the pinned section and omits an empty other section', () => {
+    mount({
+      useSessions: hook(sessionState([
+        summary('blank', 1, { blank: true }), summary('one', 3), summary('two', 2),
+      ], { main: sid('blank') })),
+      useWorkspaces: hook(workspaceState([], [], [sid('one'), sid('two')])),
+    })
+    fireEvent.click(screen.getByRole('button', { name: '视图选项' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '单列表' }))
+    const pinned = screen.getByRole('group', { name: '已置顶' })
+    expect(screen.getAllByRole('group')).toEqual([pinned])
+    expect(pinned.parentElement?.firstElementChild?.textContent).toContain('新会话')
+    expect(within(pinned).getAllByRole('treeitem').map(row => row.textContent)).toEqual([
+      expect.stringContaining('one'), expect.stringContaining('two'),
+    ])
+  })
+
+  it('remounts only the Session that changes section and returns keyboard focus to it', () => {
+    const b = mount({
+      useSessions: hook(sessionState([summary('one', 3), summary('two', 2), summary('three', 1)])),
+      useWorkspaces: hook(workspaceState([], [])),
+    })
+    fireEvent.click(screen.getByRole('button', { name: '视图选项' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '单列表' }))
+    const row = (title: string) => screen.getByText(title).closest('[role="treeitem"]') as HTMLElement
+    const menuButton = (title: string) => within(row(title)).getByRole('button')
+    const twoButton = menuButton('two')
+    // The focused row survives an unrelated update in place, then follows its Session into the pinned section.
+    const oneRow = row('one')
+    act(() => { oneRow.focus() })
+    rerender(b, { useSessions: hook(sessionState([summary('one', 3), summary('two', 2), summary('three', 0)])) })
+    expect(document.activeElement).toBe(oneRow)
+    rerender(b, { useWorkspaces: hook(workspaceState([], [], [sid('one')])) })
+    expect(document.activeElement).toBe(row('one'))
+    expect(row('one')).not.toBe(oneRow)
+    // The rows that kept their section did not remount.
+    expect(menuButton('two')).toBe(twoButton)
+    // The row's focused button follows it back when the Host unpins the Session.
+    const oneButton = menuButton('one')
+    act(() => { oneButton.focus() })
+    rerender(b, { useWorkspaces: hook(workspaceState([], [])) })
+    expect(document.activeElement).toBe(menuButton('one'))
+    expect(document.activeElement).not.toBe(oneButton)
+    expect(menuButton('two')).toBe(twoButton)
+  })
+
+  it('leaves focus alone when it moved elsewhere or the focused Session left the list', () => {
+    const b = mount({
+      useSessions: hook(sessionState([summary('one', 3), summary('two', 2), summary('three', 1)])),
+      useWorkspaces: hook(workspaceState([], [])),
+    })
+    fireEvent.click(screen.getByRole('button', { name: '视图选项' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '单列表' }))
+    const row = (title: string) => screen.getByText(title).closest('[role="treeitem"]') as HTMLElement
+    const menuButton = (title: string) => within(row(title)).getByRole('button')
+    const viewOptions = screen.getByRole('button', { name: '视图选项' })
+    // Focus that left the button before its row remounts is not pulled back.
+    act(() => { menuButton('one').focus(); viewOptions.focus() })
+    rerender(b, { useWorkspaces: hook(workspaceState([], [], [sid('one')])) })
+    expect(document.activeElement).toBe(viewOptions)
+    // Focus that left a mounted button is forgotten at the next commit.
+    act(() => { menuButton('one').focus(); viewOptions.focus() })
+    rerender(b, { useSessions: hook(sessionState([summary('one', 3), summary('two', 2), summary('three', 0)])) })
+    rerender(b, { useWorkspaces: hook(workspaceState([], [])) })
+    expect(document.activeElement).toBe(viewOptions)
+    // A focused Session that leaves the list drops focus without a target to return it to.
+    act(() => { row('three').focus() })
+    rerender(b, { useSessions: hook(sessionState([summary('one', 3), summary('two', 2)])) })
+    expect(document.activeElement).toBe(document.body)
+  })
+
+  it('ends a flat drag whose source row changes pinned block while the drag runs', () => {
+    const sessions = sessionState([summary('one', 3), summary('two', 2), summary('three', 1)])
+    const b = mount({
+      useSessions: hook(sessions),
+      useWorkspaces: hook(workspaceState([], [], [sid('one')])),
+    })
+    fireEvent.click(screen.getByRole('button', { name: '视图选项' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '单列表' }))
+    const row = (title: string) => screen.getByText(title).closest('[role="treeitem"]') as HTMLElement
+    row('three').getBoundingClientRect = () => ({ top: 100, bottom: 134, left: 0, right: 200, width: 200, height: 34, x: 0, y: 100, toJSON: () => ({}) })
+    fireEvent.dragStart(row('two'), { dataTransfer: dragData() })
+    fireDrag(row('three'), 'dragOver', 105)
+    const over = createEvent.dragOver(document.body)
+    Object.defineProperty(over, 'dataTransfer', { value: dragData() })
+    fireEvent(document.body, over)
+    expect(over.defaultPrevented).toBe(true)
+    // The Host pins the dragged Session elsewhere: its row moves to the pinned section and
+    // remounts, so no dragend arrives for it.
+    rerender(b, { useWorkspaces: hook(workspaceState([], [], [sid('one'), sid('two')])) })
+    const after = createEvent.dragOver(document.body)
+    Object.defineProperty(after, 'dataTransfer', { value: dragData() })
+    fireEvent(document.body, after)
+    expect(after.defaultPrevented).toBe(false)
+    // A drop on the former target commits nothing: the drag has ended with its source.
+    fireDrag(row('three'), 'drop', 105)
+    expect(b.store.getSnapshot().sessionOrderByAccount[FLAT_SESSION_ORDER_KEY]).toBeUndefined()
+  })
+
   it('persists Ungrouped drag order in both modes', async () => {
     const sessions = sessionState([summary('one', 3), summary('two', 2), summary('three', 1)])
     const b = mount({

@@ -393,10 +393,29 @@
   padding-bottom: 16px;
 }
 
+/* Flat-list sections wrap their rows in containers, so the row rhythm reaches inside them. */
 .flatList > * + *,
+.flatList > [data-section] > * + *,
 .searchTree > [role='treeitem'] + [role='treeitem'],
 .groupSection > * + * {
   margin-top: 2px;
+}
+
+/* Label of one flat-list section (pinned Sessions, then the rest): a 12px text row on the
+   toolbar label's text axis, sized like the Show more row so the list keeps one rhythm. */
+.sectionHeading {
+  display: flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 var(--dsh-sidebar-row-padding) 0 calc(var(--dsh-sidebar-row-padding) - 1px);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+/* A labelled section stays closer to its own rows than to the rows or blank row above it. */
+.flatList > * + [role='group'] {
+  margin-top: 10px;
 }
 
 .searchStatus {
