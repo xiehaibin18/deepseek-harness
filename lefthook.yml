@@ -22,6 +22,7 @@ pre-commit:
       glob: '*.{ts,tsx,mts,cts,mjs}'
       exclude:
         - 'vendor/*/src/**'
+        - 'vendor/im/*/src/**'
       run: >-
         sh -c 'if command -v bun >/dev/null 2>&1; then exec bun "$@"; else exec node_modules/.bin/tsx "$@"; fi' sh
         scripts/run-oxlint.ts --config .oxlintrc.staged.json --fix --no-error-on-unmatched-pattern {staged_files}

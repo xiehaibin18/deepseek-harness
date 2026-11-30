@@ -230,3 +230,27 @@ snapshots:
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('compareLockfiles ignores peer-only auto-installed pnpm subgraphs omitted by Bun', () => {
+  const pnpmWithOptionalPeer = samplePnpm
+    .replace(
+      '    peerDependencies:\n      ms: ^2.0.0',
+      '    peerDependencies:\n      ms: ^2.0.0\n      legacy-types: ^1.0.0',
+    )
+    .replace(
+      '  picomatch@4.0.7:\n    resolution: {integrity: sha512-ddd==}',
+      '  picomatch@4.0.7:\n    resolution: {integrity: sha512-ddd==}\n\n  legacy-types@1.0.0:\n    resolution: {integrity: sha512-leg==}\n\n  legacy-helper@1.0.0:\n    resolution: {integrity: sha512-hlp==}',
+    )
+    .replace(
+      '    dependencies:\n      ms: 2.1.3\n      picomatch: 4.0.4',
+      '    dependencies:\n      ms: 2.1.3\n      legacy-types: 1.0.0\n      picomatch: 4.0.4',
+    )
+    .replace(
+      '  picomatch@4.0.7: {}',
+      '  picomatch@4.0.7: {}\n  legacy-types@1.0.0:\n    dependencies:\n      legacy-helper: 1.0.0\n  legacy-helper@1.0.0: {}',
+    )
+  const result = compareLockfiles(pnpmWithOptionalPeer, sampleBun)
+  assert.equal(result.inSync, true)
+  assert.deepEqual(result.missingInBun, [])
+  assert.deepEqual(result.missingTransitiveInBun, [])
+})

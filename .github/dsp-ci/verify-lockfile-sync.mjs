@@ -308,13 +308,66 @@ export function compareLockfiles(pnpmText, bunText) {
   const pnpm = parsePnpmLockfile(pnpmText)
   const bun = parseBunLockfile(bunText)
 
+  // Collect declared peerDependencies from both lockfiles so peer-dependency hoisting differences
+  // are excluded while all non-peer dependencies and optionalDependencies are compared bidirectionally.
+  const peersByParent = new Map()
+  const addPeerNames = (parent, names) => {
+    if (!names) return
+    if (!peersByParent.has(parent)) peersByParent.set(parent, new Set())
+    const set = peersByParent.get(parent)
+    for (const name of names) set.add(name)
+  }
+  for (const [parent, peerSet] of pnpm.packagePeers) addPeerNames(parent, peerSet)
+  for (const entry of Object.values(bun.rawPackages)) {
+    if (!Array.isArray(entry) || typeof entry[0] !== 'string') continue
+    const meta = entry.find(item => item && typeof item === 'object' && !Array.isArray(item))
+    if (meta?.peerDependencies) addPeerNames(entry[0], Object.keys(meta.peerDependencies))
+  }
+
+  const pnpmNonPeerEdges = new Map()
+  const referencedInSnapshots = new Set()
+  for (const [parent, depMap] of pnpm.snapshotEdges) {
+    const peers = peersByParent.get(parent)
+    for (const [depName, specSet] of depMap) {
+      for (const target of specSet) referencedInSnapshots.add(target)
+      if (peers?.has(depName)) continue
+      if (!pnpmNonPeerEdges.has(parent)) pnpmNonPeerEdges.set(parent, new Map())
+      pnpmNonPeerEdges.get(parent).set(depName, new Set(specSet))
+    }
+  }
+
+  // Packages reachable from workspace importers (or standalone fixture entries) via non-peer edges.
+  // Packages outside this set exist in pnpm-lock.yaml solely because pnpm auto-installed a peer
+  // dependency (e.g. an optional peer under a different major) that Bun's isolated installer omits.
+  const requiredPnpmPackages = new Set()
+  const queue = []
+  const enqueue = (spec) => {
+    if (requiredPnpmPackages.has(spec)) return
+    requiredPnpmPackages.add(spec)
+    queue.push(spec)
+  }
+  for (const depMap of pnpm.importers.values()) {
+    for (const spec of depMap.values()) enqueue(spec)
+  }
+  for (const spec of pnpm.packages.keys()) {
+    if (!referencedInSnapshots.has(spec)) enqueue(spec)
+  }
+  while (queue.length > 0) {
+    const current = queue.shift()
+    const depMap = pnpmNonPeerEdges.get(current)
+    if (!depMap) continue
+    for (const specSet of depMap.values()) {
+      for (const target of specSet) enqueue(target)
+    }
+  }
+
   const missingInBun = []
   const extraInBun = []
   const integrityMismatches = []
 
   for (const [spec, integrity] of pnpm.packages) {
     if (!bun.packages.has(spec)) {
-      missingInBun.push(spec)
+      if (requiredPnpmPackages.has(spec)) missingInBun.push(spec)
     } else if (bun.packages.get(spec) !== integrity) {
       integrityMismatches.push({ spec, pnpm: integrity, bun: bun.packages.get(spec) })
     }
@@ -348,32 +401,6 @@ export function compareLockfiles(pnpmText, bunText) {
     }
   }
 
-  // Collect declared peerDependencies from both lockfiles so peer-dependency hoisting differences
-  // are excluded while all non-peer dependencies and optionalDependencies are compared bidirectionally.
-  const peersByParent = new Map()
-  const addPeerNames = (parent, names) => {
-    if (!names) return
-    if (!peersByParent.has(parent)) peersByParent.set(parent, new Set())
-    const set = peersByParent.get(parent)
-    for (const name of names) set.add(name)
-  }
-  for (const [parent, peerSet] of pnpm.packagePeers) addPeerNames(parent, peerSet)
-  for (const entry of Object.values(bun.rawPackages)) {
-    if (!Array.isArray(entry) || typeof entry[0] !== 'string') continue
-    const meta = entry.find(item => item && typeof item === 'object' && !Array.isArray(item))
-    if (meta?.peerDependencies) addPeerNames(entry[0], Object.keys(meta.peerDependencies))
-  }
-
-  const pnpmNonPeerEdges = new Map()
-  for (const [parent, depMap] of pnpm.snapshotEdges) {
-    const peers = peersByParent.get(parent)
-    for (const [depName, specSet] of depMap) {
-      if (peers?.has(depName)) continue
-      if (!pnpmNonPeerEdges.has(parent)) pnpmNonPeerEdges.set(parent, new Map())
-      pnpmNonPeerEdges.get(parent).set(depName, new Set(specSet))
-    }
-  }
-
   const bunNonPeerEdges = new Map()
   for (const [pkgKey, entry] of Object.entries(bun.rawPackages)) {
     if (!Array.isArray(entry) || typeof entry[0] !== 'string') continue
@@ -402,6 +429,7 @@ export function compareLockfiles(pnpmText, bunText) {
 
   const allParents = new Set([...pnpmNonPeerEdges.keys(), ...bunNonPeerEdges.keys()])
   for (const parent of allParents) {
+    if (!requiredPnpmPackages.has(parent) && !bun.packages.has(parent)) continue
     const pnpmDeps = pnpmNonPeerEdges.get(parent) ?? new Map()
     const bunDeps = bunNonPeerEdges.get(parent) ?? new Map()
     for (const [depName, pnpmAllowed] of pnpmDeps) {

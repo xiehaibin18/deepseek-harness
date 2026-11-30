@@ -119,7 +119,12 @@ export interface ExternalModuleResolution {
  */
 export function indexWorkspaceManifests(repoRoot: string): Map<string, WorkspacePackageManifest> {
   const manifests = new Map<string, WorkspacePackageManifest>()
-  const files = globSync(['packages/*/*/package.json', 'vendor/*/package.json', 'apps/*/package.json'], { cwd: repoRoot })
+  const files = globSync([
+    'packages/*/*/package.json',
+    'vendor/*/package.json',
+    'vendor/im/*/package.json',
+    'apps/*/package.json',
+  ], { cwd: repoRoot })
   for (const rel of files.sort()) {
     const full = join(repoRoot, rel)
     const raw = JSON.parse(readFileSync(full, 'utf8')) as {
