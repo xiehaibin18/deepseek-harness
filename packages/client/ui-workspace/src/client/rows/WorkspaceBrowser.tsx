@@ -14,7 +14,7 @@
  * are slot entries with their own behavior, so this component threads no
  * action callbacks and hosts no action surface.
  */
-import { type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { type CSSProperties, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import clsx from 'clsx'
 import { WorkspaceDialogs } from './WorkspaceDialogs.tsx'
 import {
@@ -136,6 +136,59 @@ function useNativeDragAcceptance(active: boolean): void {
       document.removeEventListener('drop', acceptDrop)
     }
   }, [active])
+}
+
+/** Tab stops inside a row, in DOM order; SVG icon `use` elements carry an `href` but never take focus. */
+const ROW_TAB_STOPS = 'button, a[href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
+
+/** The control of a flat-list row that held focus, for the remount a section change forces. */
+interface FocusedRowControl {
+  /** The row's `data-row-key`; a Session row is `session:<id>`. */
+  rowKey: string | undefined
+  /** Index among the row's tab stops, -1 for the row itself. */
+  index: number
+  element: Element
+}
+
+/**
+ * A flat-list row that changes section remounts (React keys are scoped to the
+ * parent), and unmounting the focused control drops focus to the body. The
+ * control that held focus is remembered; when a commit detaches it and focus
+ * went with it, the same control of the row at the same key takes focus back.
+ * The row is focused first so that keyboard-modality CSS reveals its actions.
+ */
+function useRowFocusRestore(): void {
+  const focused = useRef<FocusedRowControl | null>(null)
+  useEffect(() => {
+    const remember = (event: FocusEvent): void => {
+      /* v8 ignore next -- narrowing guard: focusin is dispatched on an Element. */
+      if (!(event.target instanceof Element)) return
+      const row = event.target.closest<HTMLElement>('[data-row-key^="session:"]')
+      if (row === null) return
+      const stops = Array.from(row.querySelectorAll(ROW_TAB_STOPS))
+      focused.current = { rowKey: row.dataset.rowKey, index: stops.indexOf(event.target), element: event.target }
+    }
+    document.addEventListener('focusin', remember)
+    return () => { document.removeEventListener('focusin', remember) }
+  }, [])
+  useLayoutEffect(() => {
+    const record = focused.current
+    if (record === null) return
+    if (record.element.isConnected) {
+      // Focus that left the mounted control for good must not be pulled back later.
+      if (!record.element.contains(document.activeElement)) focused.current = null
+      return
+    }
+    focused.current = null
+    const active = document.activeElement
+    if (active !== null && active !== document.body) return
+    const row = Array.from(document.querySelectorAll<HTMLElement>('[data-row-key]'))
+      .find(element => element.dataset.rowKey === record.rowKey)
+    /* v8 ignore next -- narrowing guard: a focused row leaves the DOM only with its list. */
+    if (row === undefined) return
+    row.focus()
+    row.querySelectorAll<HTMLElement>(ROW_TAB_STOPS)[record.index]?.focus()
+  })
 }
 
 /** Grouping, ordering, and archived-filter menu; own open state so it resets with the wide chrome. */
@@ -306,6 +359,21 @@ function EmptySessions({ rowState, onLeaveArchivedOnly, t }: Pick<SessionTreePro
           {t('empty.viewOthers')}
         </button>
       )}
+    </div>
+  )
+}
+
+/**
+ * Visual label of one flat-list section. The enclosing `role="group"` carries the
+ * accessible name, so the label itself is hidden from assistive technology; its
+ * row key lets AnimatedRows fade it in and out with the rows around it.
+ * @param props.rowKey - the section's key in the list's `rowKeys`.
+ * @param props.label - the section's localized name.
+ */
+function SectionHeading({ rowKey, label }: { rowKey: string; label: string }) {
+  return (
+    <div className={css.sectionHeading} data-row-key={rowKey} aria-hidden="true">
+      {label}
     </div>
   )
 }
@@ -709,10 +777,18 @@ function FlatList({
   )
   const [drag, setDrag] = useState<DragState | null>(null)
   const dropCommitted = useRef(false)
-  useNativeDragAcceptance(drag !== null)
+  // A source row that changes pinned block or leaves the list remounts, and a
+  // remounted source never fires dragend; the drag ends with it.
+  const liveDrag = drag !== null
+    && rows.some(row => row.id === drag.sessionId && row.pinned === drag.pinned)
+    ? drag
+    : null
+  if (drag !== null && liveDrag === null) setDrag(null)
+  useNativeDragAcceptance(liveDrag !== null)
   const currentId = panelActive
     ? undefined
     : currentRowSessionId(list)
+  useRowFocusRestore()
   const commitDrag = (activeDrag: DragState, over: NonNullable<DragState['over']>): void => {
     if (dropCommitted.current) return
     dropCommitted.current = true
@@ -721,67 +797,120 @@ function FlatList({
     if (nextOrder !== undefined) setSessionOrder(FLAT_SESSION_ORDER_KEY, nextOrder)
   }
   const now = Date.now()
+  const { blank, pinned, other } = flatSections(rows)
+  // The sections are labelled groups only while a pinned row is there to separate.
+  const split = pinned.length > 0
+  const rowKey = (node: SessionNode): string => `session:${node.id}`
+  const rowKeys = rows.length === 0
+    ? ['empty']
+    : split
+      ? [
+        ...blank.map(rowKey), 'section:pinned', ...pinned.map(rowKey),
+        ...(other.length === 0 ? [] : ['section:other', ...other.map(rowKey)]),
+      ]
+      : rows.map(rowKey)
+  const renderRow = (node: SessionNode): ReactNode => {
+    const active = liveDrag !== null && liveDrag.pinned === node.pinned
+    const normalizeHalf = (half: 'before' | 'after'): 'before' | 'after' =>
+      node.blank ? 'after' : half
+    return (
+      <SessionNodeItem
+        key={node.id}
+        node={node}
+        currentId={currentId}
+        now={now}
+        level={1}
+        onOpen={open}
+        onRenameRequest={onSessionRenameRequest}
+        renderSlot={renderSlot}
+        renderFactorySlot={renderFactorySlot} useContextMenu={useContextMenu}
+        useContextMenuOpener={useContextMenuOpener}
+        onReveal={node.id === revealSessionId
+          ? () => { onSessionRevealed(node.id) }
+          : undefined}
+        useSessionAccess={useSessionAccess}
+        drag={{
+          start: () => {
+            dropCommitted.current = false
+            setDrag({ accountKey: FLAT_SESSION_ORDER_KEY, sessionId: node.id, pinned: node.pinned, over: null })
+          },
+          active,
+          marker: active && liveDrag.over?.id === node.id ? liveDrag.over.half : null,
+          hover: (half) => {
+            setDrag(current => current === null ? current : {
+              ...current, over: { id: node.id, half: normalizeHalf(half) },
+            })
+          },
+          drop: (half) => {
+            if (liveDrag !== null) commitDrag(liveDrag, { id: node.id, half: normalizeHalf(half) })
+          },
+          end: (claimed) => {
+            if (!claimed && liveDrag?.over !== null && liveDrag?.over !== undefined) commitDrag(liveDrag, liveDrag.over)
+            else setDrag(null)
+            dropCommitted.current = false
+          },
+        }}
+        home={home}
+        t={t}
+      />
+    )
+  }
   return (
     <HoverCardGroup className={clsx(css.treeBody, css.wide)}>
       <AnimatedRows
         className={clsx(css.list, css.flatList)}
         role="tree"
         label={t('section.sessions')}
-        rowKeys={rows.length === 0 ? ['empty'] : rows.map(row => `session:${row.id}`)}
-        ready={list.phase === 'ready' && workspaceReady && drag === null}
+        rowKeys={rowKeys}
+        ready={list.phase === 'ready' && workspaceReady && liveDrag === null}
         resetKey={animationResetKey}
       >
         {rows.length === 0 && (
           <EmptySessions rowState={rowState} onLeaveArchivedOnly={onLeaveArchivedOnly} t={t} />
         )}
-        {rows.map((node) => {
-          const active = drag !== null && drag.pinned === node.pinned
-          const normalizeHalf = (half: 'before' | 'after'): 'before' | 'after' =>
-            node.blank ? 'after' : half
-          return (
-            <SessionNodeItem
-              key={node.id}
-              node={node}
-              currentId={currentId}
-              now={now}
-              onOpen={open}
-              onRenameRequest={onSessionRenameRequest}
-              renderSlot={renderSlot}
-              renderFactorySlot={renderFactorySlot} useContextMenu={useContextMenu}
-              useContextMenuOpener={useContextMenuOpener}
-              onReveal={node.id === revealSessionId
-                ? () => { onSessionRevealed(node.id) }
-                : undefined}
-              useSessionAccess={useSessionAccess}
-              drag={{
-                start: () => {
-                  dropCommitted.current = false
-                  setDrag({ accountKey: FLAT_SESSION_ORDER_KEY, sessionId: node.id, pinned: node.pinned, over: null })
-                },
-                active,
-                marker: active && drag.over?.id === node.id ? drag.over.half : null,
-                hover: (half) => {
-                  setDrag(current => current === null ? current : {
-                    ...current, over: { id: node.id, half: normalizeHalf(half) },
-                  })
-                },
-                drop: (half) => {
-                  if (drag !== null) commitDrag(drag, { id: node.id, half: normalizeHalf(half) })
-                },
-                end: (claimed) => {
-                  if (!claimed && drag?.over !== null && drag?.over !== undefined) commitDrag(drag, drag.over)
-                  else setDrag(null)
-                  dropCommitted.current = false
-                },
-              }}
-              home={home}
-              t={t}
-            />
-          )
-        })}
+        {/* The provisional blank stays above every section. The ordinary Session
+            container stays mounted, so a first pin or a last unpin remounts only
+            the Session that moved; it is a labelled group only while a pinned
+            row is there to separate. */}
+        {blank.map(renderRow)}
+        {split && (
+          <div key="section:pinned" data-section="pinned" role="group" aria-label={t('section.pinned')}>
+            <SectionHeading rowKey="section:pinned" label={t('section.pinned')} />
+            {pinned.map(renderRow)}
+          </div>
+        )}
+        {other.length > 0 && (
+          <div
+            key="section:other"
+            data-section="other"
+            role={split ? 'group' : undefined}
+            aria-label={split ? t('section.other') : undefined}
+          >
+            {split && <SectionHeading rowKey="section:other" label={t('section.other')} />}
+            {other.map(renderRow)}
+          </div>
+        )}
       </AnimatedRows>
     </HoverCardGroup>
   )
+}
+
+/**
+ * Partition flat-list rows into the provisional blank, the pinned rows, and every
+ * other row, each part keeping the derived order.
+ * @param rows - derived flat rows.
+ * @returns the three parts in render order.
+ */
+function flatSections(rows: readonly SessionNode[]): { blank: SessionNode[]; pinned: SessionNode[]; other: SessionNode[] } {
+  const blank: SessionNode[] = []
+  const pinned: SessionNode[] = []
+  const other: SessionNode[] = []
+  for (const row of rows) {
+    if (row.blank) blank.push(row)
+    else if (row.pinned) pinned.push(row)
+    else other.push(row)
+  }
+  return { blank, pinned, other }
 }
 
 interface RemoteSearchState {
