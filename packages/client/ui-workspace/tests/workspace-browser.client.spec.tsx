@@ -2399,6 +2399,46 @@ describe('WorkspaceBrowser', () => {
     ])
   })
 
+  it('fades out flat-list section headings through AnimatedRows when they disappear', () => {
+    const originalAnimate = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'animate')
+    const measure = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      top: 10, bottom: 40, left: 0, right: 200, width: 200, height: 30, x: 0, y: 10, toJSON: () => ({}),
+    })
+    vi.stubGlobal('matchMedia', () => ({ matches: false }))
+    Object.defineProperty(HTMLElement.prototype, 'animate', {
+      configurable: true,
+      value(): Animation {
+        const methods: Pick<Animation, 'onfinish' | 'cancel'> = { onfinish: null, cancel: vi.fn<() => void>() }
+        return methods as Animation
+      },
+    })
+    try {
+      const sessions = sessionState([summary('one', 3), summary('two', 2)])
+      const b = mount({
+        useSessions: hook(sessions),
+        useWorkspaces: hook(workspaceState([], [], [sid('one')])),
+      })
+      fireEvent.click(screen.getByRole('button', { name: '视图选项' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: '单列表' }))
+      const tree = screen.getByRole('tree', { name: '会话' })
+      const overlay = tree.nextElementSibling as HTMLElement
+      fireEvent.pointerDown(tree)
+
+      // Pinning the last ordinary Session keeps row order unchanged; AnimatedRows still sees section:other leave.
+      rerender(b, { useWorkspaces: hook(workspaceState([], [], [sid('one'), sid('two')])) })
+      expect(overlay.textContent).toContain('其他会话')
+
+      // Unpinning the remaining rows removes section:pinned from rowKeys so its heading fades out too.
+      rerender(b, { useWorkspaces: hook(workspaceState([], [])) })
+      expect(overlay.textContent).toContain('已置顶')
+    } finally {
+      vi.unstubAllGlobals()
+      measure.mockRestore()
+      if (originalAnimate === undefined) Reflect.deleteProperty(HTMLElement.prototype, 'animate')
+      else Object.defineProperty(HTMLElement.prototype, 'animate', originalAnimate)
+    }
+  })
+
   it('keeps the provisional blank above the pinned section and omits an empty other section', () => {
     mount({
       useSessions: hook(sessionState([

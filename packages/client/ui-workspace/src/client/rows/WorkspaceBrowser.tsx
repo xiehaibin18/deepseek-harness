@@ -804,11 +804,11 @@ function FlatList({
   const rowKeys = rows.length === 0
     ? ['empty']
     : split
-      ? rows.map(rowKey)
-      : [
+      ? [
         ...blank.map(rowKey), 'section:pinned', ...pinned.map(rowKey),
         ...(other.length === 0 ? [] : ['section:other', ...other.map(rowKey)]),
       ]
+      : rows.map(rowKey)
   const renderRow = (node: SessionNode): ReactNode => {
     const active = liveDrag !== null && liveDrag.pinned === node.pinned
     const normalizeHalf = (half: 'before' | 'after'): 'before' | 'after' =>
